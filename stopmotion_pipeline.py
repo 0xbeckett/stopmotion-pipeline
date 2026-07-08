@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""CPU-only asset-rig stop-motion proof of loop.
+"""CPU-only asset-rig stop-motion pipeline with storyboard + review checkpoints.
 
 The model/art step is intentionally represented by isolated transparent part PNGs.
 The renderer never generates or asks for composed frames; it imports those assets,
-poses a tiny 2D cutout rig from code, asserts geometry, and encodes an mp4.
+poses a tiny 2D cutout rig from code, asserts geometry, and encodes mp4s.
+
+VID review commands model the human-in-the-loop workflow for animation tickets:
+storyboard checkpoint -> human approval -> low-fps rough cut checkpoint -> notes -> revised cut.
+The local checkpoint store is deliberately durable so a released worker can be respawned and
+continue the same ticket from committed progress instead of opening a new ticket.
 """
 
 from __future__ import annotations
@@ -15,6 +20,7 @@ import math
 import shutil
 import subprocess
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -28,17 +34,62 @@ ROOT = Path(__file__).resolve().parent
 ASSET_DIR = ROOT / "assets" / "puppet_parts"
 OUTPUT_DIR = ROOT / "output"
 FRAME_DIR = OUTPUT_DIR / "frames"
+STORYBOARD_DIR = OUTPUT_DIR / "storyboards"
+REVIEW_DIR = OUTPUT_DIR / "review_workflow"
 META_PATH = ASSET_DIR / "rig_metadata.json"
 VIDEO_PATH = OUTPUT_DIR / "puppet_loop.mp4"
+DRAFT_VIDEO_PATH = OUTPUT_DIR / "puppet_loop_rough_4fps.mp4"
 VALIDATION_PATH = OUTPUT_DIR / "validation_summary.json"
+MAX_REVIEW_ROUNDS = 3
 
 FPS = 12
 FRAME_COUNT = 24  # 2 seconds at 12 fps
+DURATION_SECONDS = FRAME_COUNT / FPS
+DRAFT_FPS = 4
 WIDTH = 640
 HEIGHT = 480
 BACKGROUND = (244, 238, 220)
 
 PART_NAMES = ("body", "left_arm", "right_arm")
+
+STORYBOARD_BEATS = [
+    {
+        "shot": 1,
+        "name": "Establish readable puppet silhouette",
+        "source_frame": 0,
+        "intent": "Viewer should immediately read a paper cutout puppet centered on a simple stage.",
+    },
+    {
+        "shot": 2,
+        "name": "Left-arm high pose",
+        "source_frame": 6,
+        "intent": "The asymmetric arm pose should read as the start of a friendly wave, not abstract shapes.",
+    },
+    {
+        "shot": 3,
+        "name": "Return through neutral",
+        "source_frame": 12,
+        "intent": "The body stays anchored while both arms preserve their hinge relationship to the shoulders.",
+    },
+    {
+        "shot": 4,
+        "name": "Right-arm high pose / loop handoff",
+        "source_frame": 18,
+        "intent": "The opposite extreme closes the loop and validates that timing reads before a render is spent.",
+    },
+]
+
+APPROVAL_TOKENS = (
+    "approve",
+    "approved",
+    "ship it",
+    "looks good",
+    "lgtm",
+    "go ahead",
+    "yes",
+    "works for me",
+)
+NEGATION_TOKENS = ("but", "except", "change", "revise", "adjust", "not ", "needs", "make ")
 
 
 def heartbeat(message: str) -> None:
@@ -70,6 +121,13 @@ def rotate_vec(v: Vec, angle_deg: float) -> Vec:
 
 def dist(a: Vec, b: Vec) -> float:
     return math.hypot(a.x - b.x, a.y - b.y)
+
+
+def rel(path: Path) -> str:
+    try:
+        return str(path.relative_to(ROOT))
+    except ValueError:
+        return str(path)
 
 
 def ensure_dirs() -> None:
@@ -157,6 +215,7 @@ def write_metadata() -> dict[str, Any]:
         "description": "Three isolated transparent puppet part images; no composed source frames.",
         "fps": FPS,
         "frame_count": FRAME_COUNT,
+        "duration_seconds": DURATION_SECONDS,
         "resolution": [WIDTH, HEIGHT],
         "parts": {
             "body": {
@@ -187,9 +246,9 @@ def generate_assets() -> None:
         path = ASSET_DIR / name
         img.save(path)
         bbox = img.getbbox()
-        heartbeat(f"wrote isolated part {path.relative_to(ROOT)} bbox={bbox}")
+        heartbeat(f"wrote isolated part {rel(path)} bbox={bbox}")
     write_metadata()
-    heartbeat(f"wrote {META_PATH.relative_to(ROOT)}")
+    heartbeat(f"wrote {rel(META_PATH)}")
 
 
 def load_metadata() -> dict[str, Any]:
@@ -201,8 +260,8 @@ def load_metadata() -> dict[str, Any]:
 def load_part_images(metadata: dict[str, Any]) -> dict[str, Image.Image]:
     images: dict[str, Image.Image] = {}
     for part in PART_NAMES:
-        rel = metadata["parts"][part]["path"]
-        path = ASSET_DIR / rel
+        rel_path = metadata["parts"][part]["path"]
+        path = ASSET_DIR / rel_path
         if not path.exists():
             raise SystemExit(f"Missing part image {path}. Run the assets step first.")
         images[part] = Image.open(path).convert("RGBA")
@@ -358,7 +417,27 @@ def paste_part(frame: Image.Image, part: Image.Image, pivot: Vec, world_pivot: V
     frame.alpha_composite(img, xy)
 
 
-def draw_frame(frame_index: int, metadata: dict[str, Any], images: dict[str, Image.Image]) -> Image.Image:
+def draw_overlay(frame: Image.Image, title: str | None = None, note: str | None = None) -> None:
+    if not title and not note:
+        return
+    draw = ImageDraw.Draw(frame)
+    lines = [line for line in (title, note) if line]
+    pad = 10
+    line_h = 16
+    box_h = pad * 2 + line_h * len(lines)
+    draw.rectangle((8, 8, WIDTH - 8, 8 + box_h), fill=(255, 252, 236, 224), outline=(89, 63, 48, 255))
+    for i, line in enumerate(lines):
+        draw.text((18, 16 + i * line_h), line[:90], fill=(53, 42, 34, 255))
+
+
+def draw_frame(
+    frame_index: int,
+    metadata: dict[str, Any],
+    images: dict[str, Image.Image],
+    *,
+    title: str | None = None,
+    note: str | None = None,
+) -> Image.Image:
     pose = pose_for_frame(frame_index, metadata)
     frame = Image.new("RGBA", (WIDTH, HEIGHT), BACKGROUND + (255,))
     draw = ImageDraw.Draw(frame)
@@ -372,13 +451,26 @@ def draw_frame(frame_index: int, metadata: dict[str, Any], images: dict[str, Ima
     paste_part(frame, images["left_arm"], v_from_pair(parts["left_arm"]["pivot"]), pose.left_shoulder, pose.left_angle)
     paste_part(frame, images["right_arm"], v_from_pair(parts["right_arm"]["pivot"]), pose.right_shoulder, pose.right_angle)
     paste_part(frame, images["body"], v_from_pair(parts["body"]["pivot"]), pose.body_pivot, pose.body_angle)
+    draw_overlay(frame, title=title, note=note)
     return frame.convert("RGB")
 
 
-def encode_video() -> None:
+def output_frame_count(fps: int) -> int:
+    if fps <= 0:
+        raise ValueError("fps must be positive")
+    return max(1, int(round(DURATION_SECONDS * fps)))
+
+
+def source_frame_for_output(output_index: int, fps: int) -> int:
+    # Preserve clip timing: output frame t maps to the base 12fps pose at the same timestamp.
+    t = output_index / fps
+    return min(FRAME_COUNT - 1, int(round(t * FPS)))
+
+
+def encode_video(frame_dir: Path, video_path: Path, fps: int) -> None:
     if not shutil.which("ffmpeg"):
         raise SystemExit("ffmpeg is required to encode mp4")
-    heartbeat("encoding mp4 with ffmpeg libx264 ultrafast CPU preset")
+    heartbeat(f"encoding mp4 at {fps} fps with ffmpeg libx264 ultrafast CPU preset")
     cmd = [
         "ffmpeg",
         "-y",
@@ -386,9 +478,9 @@ def encode_video() -> None:
         "-loglevel",
         "error",
         "-framerate",
-        str(FPS),
+        str(fps),
         "-i",
-        str(FRAME_DIR / "frame_%03d.png"),
+        str(frame_dir / "frame_%03d.png"),
         "-c:v",
         "libx264",
         "-preset",
@@ -399,36 +491,52 @@ def encode_video() -> None:
         "yuv420p",
         "-movflags",
         "+faststart",
-        str(VIDEO_PATH),
+        str(video_path),
     ]
     subprocess.run(cmd, check=True)
-    heartbeat(f"wrote {VIDEO_PATH.relative_to(ROOT)} ({VIDEO_PATH.stat().st_size} bytes)")
+    heartbeat(f"wrote {rel(video_path)} ({video_path.stat().st_size} bytes)")
 
 
-def render_clip() -> None:
+def render_clip(
+    *,
+    fps: int = FPS,
+    video_path: Path = VIDEO_PATH,
+    frame_dir: Path = FRAME_DIR,
+    validation_path: Path | None = VALIDATION_PATH,
+    title: str | None = None,
+    note: str | None = None,
+) -> dict[str, Any]:
     ensure_dirs()
+    video_path.parent.mkdir(parents=True, exist_ok=True)
     metadata = load_metadata()
     images = load_part_images(metadata)
     # Fail before rendering if deterministic rig ground truth is invalid.
     for message in validate_assets(metadata, images) + validate_pose_geometry(metadata):
         heartbeat(f"assertion ok: {message}")
 
-    if FRAME_DIR.exists():
-        shutil.rmtree(FRAME_DIR)
-    FRAME_DIR.mkdir(parents=True)
-    heartbeat(f"rendering {FRAME_COUNT} frames at {WIDTH}x{HEIGHT}, {FPS} fps (CPU Pillow compositor)")
-    for frame_index in range(FRAME_COUNT):
-        frame = draw_frame(frame_index, metadata, images)
-        frame_path = FRAME_DIR / f"frame_{frame_index:03d}.png"
+    if frame_dir.exists():
+        shutil.rmtree(frame_dir)
+    frame_dir.mkdir(parents=True)
+    frames = output_frame_count(fps)
+    heartbeat(f"rendering {frames} frames at {WIDTH}x{HEIGHT}, {fps} fps (CPU Pillow compositor)")
+    for output_index in range(frames):
+        source_index = source_frame_for_output(output_index, fps)
+        frame = draw_frame(source_index, metadata, images, title=title, note=note)
+        frame_path = frame_dir / f"frame_{output_index:03d}.png"
         frame.save(frame_path, optimize=False)
-        heartbeat(f"rendered frame {frame_index + 1}/{FRAME_COUNT}: {frame_path.relative_to(ROOT)}")
-    encode_video()
-    write_validation_summary(metadata, images)
+        heartbeat(
+            f"rendered frame {output_index + 1}/{frames}: {rel(frame_path)} "
+            f"(sampled source pose {source_index}/{FRAME_COUNT - 1})"
+        )
+    encode_video(frame_dir, video_path, fps)
+    if validation_path is not None:
+        return write_validation_summary(metadata, images, video_path=video_path, validation_path=validation_path, expected_fps=fps, expected_frames=frames)
+    return ffprobe_video(video_path, expected_fps=fps, expected_frames=frames)
 
 
-def ffprobe_video() -> dict[str, Any]:
-    if not VIDEO_PATH.exists():
-        raise AssertionError(f"Missing rendered video {VIDEO_PATH}")
+def ffprobe_video(video_path: Path = VIDEO_PATH, *, expected_fps: int = FPS, expected_frames: int = FRAME_COUNT) -> dict[str, Any]:
+    if not video_path.exists():
+        raise AssertionError(f"Missing rendered video {video_path}")
     if not shutil.which("ffprobe"):
         raise SystemExit("ffprobe is required for video validation")
     cmd = [
@@ -441,7 +549,7 @@ def ffprobe_video() -> dict[str, Any]:
         "stream=width,height,r_frame_rate,duration,nb_frames",
         "-of",
         "json",
-        str(VIDEO_PATH),
+        str(video_path),
     ]
     data = json.loads(subprocess.check_output(cmd, text=True))
     stream = data["streams"][0]
@@ -453,13 +561,13 @@ def ffprobe_video() -> dict[str, Any]:
     frames = int(stream.get("nb_frames", 0))
     if (width, height) != (WIDTH, HEIGHT):
         raise AssertionError(f"video resolution mismatch: {(width, height)} != {(WIDTH, HEIGHT)}")
-    if abs(fps - FPS) > 0.01:
-        raise AssertionError(f"video fps mismatch: {fps} != {FPS}")
-    if duration > 2.01:
+    if abs(fps - expected_fps) > 0.01:
+        raise AssertionError(f"video fps mismatch: {fps} != {expected_fps}")
+    if duration > DURATION_SECONDS + 0.05:
         raise AssertionError(f"video too long: {duration}s")
-    if frames and frames != FRAME_COUNT:
-        raise AssertionError(f"video frame count mismatch: {frames} != {FRAME_COUNT}")
-    return {"width": width, "height": height, "fps": fps, "duration": duration, "frames": frames}
+    if frames and frames != expected_frames:
+        raise AssertionError(f"video frame count mismatch: {frames} != {expected_frames}")
+    return {"width": width, "height": height, "fps": fps, "duration": duration, "frames": frames, "path": rel(video_path)}
 
 
 def file_sha256(path: Path) -> str:
@@ -470,31 +578,147 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def write_validation_summary(metadata: dict[str, Any], images: dict[str, Image.Image]) -> None:
+def write_validation_summary(
+    metadata: dict[str, Any],
+    images: dict[str, Image.Image],
+    *,
+    video_path: Path = VIDEO_PATH,
+    validation_path: Path = VALIDATION_PATH,
+    expected_fps: int = FPS,
+    expected_frames: int = FRAME_COUNT,
+) -> dict[str, Any]:
     asset_messages = validate_assets(metadata, images)
     pose_messages = validate_pose_geometry(metadata)
-    video_info = ffprobe_video()
+    video_info = ffprobe_video(video_path, expected_fps=expected_fps, expected_frames=expected_frames)
     summary = {
         "status": "pass",
         "source_of_truth": "code rig geometry, not a model/vision score",
         "assets": asset_messages,
         "pose_geometry": pose_messages,
-        "video": video_info | {"path": str(VIDEO_PATH.relative_to(ROOT)), "sha256": file_sha256(VIDEO_PATH)},
+        "video": video_info | {"sha256": file_sha256(video_path)},
     }
-    VALIDATION_PATH.write_text(json.dumps(summary, indent=2) + "\n")
-    heartbeat(f"wrote validation summary {VALIDATION_PATH.relative_to(ROOT)}")
+    validation_path.parent.mkdir(parents=True, exist_ok=True)
+    validation_path.write_text(json.dumps(summary, indent=2) + "\n")
+    heartbeat(f"wrote validation summary {rel(validation_path)}")
+    return summary
 
 
-def run_assertions() -> None:
+def run_assertions(video_path: Path = VIDEO_PATH, *, expected_fps: int = FPS, expected_frames: int = FRAME_COUNT) -> None:
     metadata = load_metadata()
     images = load_part_images(metadata)
     messages = validate_assets(metadata, images) + validate_pose_geometry(metadata)
-    video_info = ffprobe_video()
+    video_info = ffprobe_video(video_path, expected_fps=expected_fps, expected_frames=expected_frames)
     for message in messages:
         heartbeat(f"assertion ok: {message}")
     heartbeat(f"assertion ok: video {video_info}")
-    write_validation_summary(metadata, images)
+    write_validation_summary(metadata, images, video_path=video_path, expected_fps=expected_fps, expected_frames=expected_frames)
     heartbeat("all deterministic validation assertions passed")
+
+
+def wrap_text(text: str, width: int = 42) -> list[str]:
+    words = text.split()
+    lines: list[str] = []
+    current: list[str] = []
+    for word in words:
+        candidate = " ".join(current + [word])
+        if len(candidate) > width and current:
+            lines.append(" ".join(current))
+            current = [word]
+        else:
+            current.append(word)
+    if current:
+        lines.append(" ".join(current))
+    return lines
+
+
+def generate_storyboard(
+    *,
+    ticket_id: str = "local",
+    round_number: int = 1,
+    feedback_note: str | None = None,
+    out_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Generate a cheap storyboard: still key poses, contact sheet, beat sheet, no video render."""
+    ensure_dirs()
+    metadata = load_metadata()
+    images = load_part_images(metadata)
+    out_dir = out_dir or STORYBOARD_DIR / ticket_id / f"round_{round_number}"
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    for message in validate_assets(metadata, images) + validate_pose_geometry(metadata):
+        heartbeat(f"storyboard assertion ok: {message}")
+
+    thumbnail_paths: list[Path] = []
+    thumb_w, thumb_h = 320, 240
+    title = f"Storyboard r{round_number}: puppet wave direction"
+    note = feedback_note and f"revision note: {feedback_note[:70]}"
+    for beat in STORYBOARD_BEATS:
+        frame = draw_frame(int(beat["source_frame"]), metadata, images, title=title, note=note)
+        thumb = frame.resize((thumb_w, thumb_h), Image.Resampling.LANCZOS)
+        draw = ImageDraw.Draw(thumb)
+        draw.rectangle((0, thumb_h - 50, thumb_w, thumb_h), fill=(255, 252, 236), outline=(89, 63, 48))
+        draw.text((8, thumb_h - 44), f"Shot {beat['shot']}: {beat['name']}", fill=(53, 42, 34))
+        draw.text((8, thumb_h - 28), f"pose frame {beat['source_frame']} — {beat['intent'][:50]}", fill=(53, 42, 34))
+        path = out_dir / f"shot_{int(beat['shot']):02d}.png"
+        thumb.save(path)
+        thumbnail_paths.append(path)
+        heartbeat(f"storyboard wrote key-pose still {rel(path)}")
+
+    sheet_w = 2 * thumb_w
+    sheet_h = 2 * thumb_h + 100
+    sheet = Image.new("RGB", (sheet_w, sheet_h), (244, 238, 220))
+    draw_sheet = ImageDraw.Draw(sheet)
+    draw_sheet.text((12, 10), "Storyboard contact sheet — direction validation before render", fill=(53, 42, 34))
+    draw_sheet.text((12, 28), "Direction hypothesis: a viewer should read a friendly paper puppet waving in a 2s loop.", fill=(53, 42, 34))
+    if feedback_note:
+        draw_sheet.text((12, 46), f"Applied feedback for this board: {feedback_note[:88]}", fill=(89, 63, 48))
+    for idx, path in enumerate(thumbnail_paths):
+        x = (idx % 2) * thumb_w
+        y = 70 + (idx // 2) * thumb_h
+        sheet.paste(Image.open(path).convert("RGB"), (x, y))
+    contact_sheet = out_dir / "contact_sheet.png"
+    sheet.save(contact_sheet)
+    heartbeat(f"storyboard wrote contact sheet {rel(contact_sheet)}")
+
+    beat_sheet = {
+        "ticketId": ticket_id,
+        "phase": "storyboard",
+        "round": round_number,
+        "low_cost": True,
+        "render_spent": False,
+        "direction_hypothesis": "Viewer should read a friendly paper cutout puppet waving clearly in a short loop.",
+        "beats": STORYBOARD_BEATS,
+        "feedback_applied": feedback_note,
+        "contact_sheet": rel(contact_sheet),
+        "thumbnails": [rel(path) for path in thumbnail_paths],
+    }
+    beat_json = out_dir / "beat_sheet.json"
+    beat_json.write_text(json.dumps(beat_sheet, indent=2) + "\n")
+    beat_md = out_dir / "beat_sheet.md"
+    beat_md.write_text(render_beat_sheet_markdown(beat_sheet) + "\n")
+    heartbeat(f"storyboard wrote beat sheet {rel(beat_md)}")
+    return beat_sheet | {"beat_sheet_json": rel(beat_json), "beat_sheet_md": rel(beat_md)}
+
+
+def render_beat_sheet_markdown(beat_sheet: dict[str, Any]) -> str:
+    lines = [
+        f"# Storyboard direction check — {beat_sheet['ticketId']} round {beat_sheet['round']}",
+        "",
+        f"**Direction hypothesis:** {beat_sheet['direction_hypothesis']}",
+        "",
+        f"**Contact sheet:** `{beat_sheet['contact_sheet']}`",
+        "",
+        "| Shot | Key still | Intent |",
+        "| --- | --- | --- |",
+    ]
+    for beat, thumb in zip(beat_sheet["beats"], beat_sheet["thumbnails"]):
+        lines.append(f"| {beat['shot']} — {beat['name']} | `{thumb}` | {beat['intent']} |")
+    if beat_sheet.get("feedback_applied"):
+        lines.extend(["", f"**Feedback applied:** {beat_sheet['feedback_applied']}"])
+    lines.extend(["", "Gate: do not render the rough cut until this storyboard is approved."])
+    return "\n".join(lines)
 
 
 def clean_outputs() -> None:
@@ -503,27 +727,415 @@ def clean_outputs() -> None:
     heartbeat("removed output directory")
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="CPU-only VIDPIP asset-rig stop-motion proof")
-    parser.add_argument(
-        "command",
-        choices=("assets", "render", "assert", "all", "clean"),
-        help="assets=write isolated part PNGs, render=pose+composite+mp4, assert=validate artifacts, all=assets+render+assert",
+def ticket_state_path(ticket_id: str) -> Path:
+    safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in ticket_id)
+    return REVIEW_DIR / f"{safe}.json"
+
+
+def now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def current_git_head() -> str | None:
+    try:
+        return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, text=True).strip()
+    except Exception:  # pragma: no cover - git may not exist in ad-hoc copies
+        return None
+
+
+def is_approval(text: str) -> bool:
+    lowered = text.lower()
+    return any(token in lowered for token in APPROVAL_TOKENS) and not any(token in lowered for token in NEGATION_TOKENS)
+
+
+def load_ticket_state(ticket_id: str) -> dict[str, Any]:
+    path = ticket_state_path(ticket_id)
+    if not path.exists():
+        raise SystemExit(f"No checkpoint state for ticket {ticket_id}. Start with: python3 stopmotion_pipeline.py workflow-start --ticket {ticket_id}")
+    return json.loads(path.read_text())
+
+
+def save_ticket_state(state: dict[str, Any]) -> None:
+    path = ticket_state_path(state["ticketId"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    state["updatedAt"] = now_iso()
+    path.write_text(json.dumps(state, indent=2) + "\n")
+    heartbeat(f"persisted ticket checkpoint state {rel(path)}")
+
+
+def new_checkpoint(
+    state: dict[str, Any],
+    *,
+    phase: str,
+    round_number: int,
+    artifact: dict[str, Any],
+    prompt: str,
+) -> None:
+    checkpoint = {
+        "id": f"ckpt-{uuid.uuid4().hex[:10]}",
+        "origin": "REVIEW",
+        "phase": phase,
+        "round": round_number,
+        "artifact": artifact,
+        "prompt": prompt,
+        "status": "awaiting_feedback",
+        "createdAt": now_iso(),
+    }
+    state.setdefault("checkpoints", []).append(checkpoint)
+    state["state"] = "awaiting_feedback"
+    state["phase"] = phase
+    state["round"] = round_number
+    state["lastCheckpointId"] = checkpoint["id"]
+    state["lastPrompt"] = prompt
+    state["liveWorker"] = False
+    heartbeat(f"SURFACE {phase} checkpoint round {round_number}: {prompt}")
+    heartbeat("RELEASE worker envelope: no live worker while awaiting_feedback")
+
+
+def start_workflow_ticket(ticket_id: str, *, force: bool = False) -> dict[str, Any]:
+    path = ticket_state_path(ticket_id)
+    if path.exists() and not force:
+        raise SystemExit(f"Ticket {ticket_id} already has state at {rel(path)}. Use --force to restart.")
+    generate_assets()
+    state = {
+        "ticketId": ticket_id,
+        "state": "in_progress",
+        "phase": "storyboard",
+        "round": 1,
+        "maxReviewRounds": MAX_REVIEW_ROUNDS,
+        "sessionId": f"local-resumable-{uuid.uuid4().hex[:12]}",
+        "createdAt": now_iso(),
+        "updatedAt": now_iso(),
+        "committedProgress": {"gitHead": current_git_head(), "stateFile": rel(path)},
+        "liveWorker": True,
+        "feedback": [],
+        "checkpoints": [],
+        "resumeCount": 0,
+    }
+    storyboard = generate_storyboard(ticket_id=ticket_id, round_number=1, out_dir=REVIEW_DIR / ticket_id / "storyboard_round_1")
+    new_checkpoint(
+        state,
+        phase="storyboard",
+        round_number=1,
+        artifact={
+            "type": "storyboard",
+            "contactSheet": storyboard["contact_sheet"],
+            "beatSheet": storyboard["beat_sheet_md"],
+            "thumbnails": storyboard["thumbnails"],
+        },
+        prompt="Storyboard gate: does this direction make sense before we spend compute on a render?",
     )
+    save_ticket_state(state)
+    return state
+
+
+def latest_checkpoint(state: dict[str, Any]) -> dict[str, Any]:
+    if not state.get("checkpoints"):
+        raise SystemExit("Ticket has no checkpoint to resume from")
+    return state["checkpoints"][-1]
+
+
+def mark_latest_checkpoint_answered(state: dict[str, Any], feedback_text: str) -> None:
+    checkpoint = latest_checkpoint(state)
+    checkpoint["status"] = "answered"
+    checkpoint["answeredAt"] = now_iso()
+    checkpoint["feedback"] = feedback_text
+
+
+def render_rough_cut_for_state(state: dict[str, Any], *, feedback_note: str | None = None) -> dict[str, Any]:
+    round_number = int(state["round"])
+    ticket_id = state["ticketId"]
+    out_dir = REVIEW_DIR / ticket_id / f"rough_round_{round_number}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    video_path = out_dir / f"puppet_rough_r{round_number}_{DRAFT_FPS}fps.mp4"
+    validation_path = out_dir / "validation_summary.json"
+    title = f"ROUGH CUT r{round_number} — {DRAFT_FPS}fps review draft"
+    note = feedback_note and f"Applied note: {feedback_note[:80]}"
+    summary = render_clip(
+        fps=DRAFT_FPS,
+        video_path=video_path,
+        frame_dir=out_dir / "frames",
+        validation_path=validation_path,
+        title=title,
+        note=note,
+    )
+    return {
+        "type": "rough_cut",
+        "fps": DRAFT_FPS,
+        "video": rel(video_path),
+        "validation": rel(validation_path),
+        "frames": summary["video"]["frames"],
+        "duration": summary["video"]["duration"],
+        "feedbackApplied": feedback_note,
+    }
+
+
+def render_final_for_state(state: dict[str, Any]) -> dict[str, Any]:
+    ticket_id = state["ticketId"]
+    out_dir = REVIEW_DIR / ticket_id / "final"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    video_path = out_dir / "puppet_final_12fps.mp4"
+    validation_path = out_dir / "validation_summary.json"
+    summary = render_clip(
+        fps=FPS,
+        video_path=video_path,
+        frame_dir=out_dir / "frames",
+        validation_path=validation_path,
+        title="FINAL RENDER — approved rough cut",
+    )
+    return {"type": "final", "fps": FPS, "video": rel(video_path), "validation": rel(validation_path), "frames": summary["video"]["frames"]}
+
+
+def handle_feedback(ticket_id: str, feedback_text: str) -> dict[str, Any]:
+    state = load_ticket_state(ticket_id)
+    if state.get("state") != "awaiting_feedback":
+        raise SystemExit(f"Ticket {ticket_id} is {state.get('state')}; feedback only resumes awaiting_feedback tickets")
+
+    phase = state["phase"]
+    round_number = int(state["round"])
+    mark_latest_checkpoint_answered(state, feedback_text)
+    state.setdefault("feedback", []).append({"phase": phase, "round": round_number, "body": feedback_text, "createdAt": now_iso()})
+    state["resumeCount"] = int(state.get("resumeCount", 0)) + 1
+    state["state"] = "in_progress"
+    state["liveWorker"] = True
+    heartbeat(f"RESUME same ticket {ticket_id} session={state['sessionId']} with feedback: {feedback_text}")
+
+    approved = is_approval(feedback_text)
+    if phase == "storyboard":
+        if approved:
+            state["phase"] = "rough_cut"
+            state["round"] = 1
+            artifact = render_rough_cut_for_state(state)
+            new_checkpoint(
+                state,
+                phase="rough_cut",
+                round_number=1,
+                artifact=artifact,
+                prompt="Okay, this is the rough draft, how does this look?",
+            )
+        else:
+            if round_number >= MAX_REVIEW_ROUNDS:
+                new_checkpoint(
+                    state,
+                    phase="storyboard_round_cap",
+                    round_number=round_number,
+                    artifact={"type": "round_cap", "maxReviewRounds": MAX_REVIEW_ROUNDS},
+                    prompt=f"Storyboard has hit {MAX_REVIEW_ROUNDS} review rounds. Approve as-is, keep going, or cancel?",
+                )
+            else:
+                next_round = round_number + 1
+                state["round"] = next_round
+                storyboard = generate_storyboard(
+                    ticket_id=ticket_id,
+                    round_number=next_round,
+                    feedback_note=feedback_text,
+                    out_dir=REVIEW_DIR / ticket_id / f"storyboard_round_{next_round}",
+                )
+                new_checkpoint(
+                    state,
+                    phase="storyboard",
+                    round_number=next_round,
+                    artifact={
+                        "type": "storyboard",
+                        "contactSheet": storyboard["contact_sheet"],
+                        "beatSheet": storyboard["beat_sheet_md"],
+                        "thumbnails": storyboard["thumbnails"],
+                    },
+                    prompt="Revised storyboard is posted. Does this direction now make sense before render?",
+                )
+    elif phase == "rough_cut":
+        if approved:
+            artifact = render_final_for_state(state)
+            state["finalArtifact"] = artifact
+            state["state"] = "in_review"
+            state["phase"] = "final_render"
+            state["liveWorker"] = False
+            heartbeat(f"rough cut approved; final render ready for reviewer: {artifact['video']}")
+        else:
+            if round_number >= MAX_REVIEW_ROUNDS:
+                new_checkpoint(
+                    state,
+                    phase="rough_cut_round_cap",
+                    round_number=round_number,
+                    artifact={"type": "round_cap", "maxReviewRounds": MAX_REVIEW_ROUNDS},
+                    prompt=f"Rough cut has hit {MAX_REVIEW_ROUNDS} review rounds. Approve as-is, keep going, or cancel?",
+                )
+            else:
+                next_round = round_number + 1
+                state["round"] = next_round
+                artifact = render_rough_cut_for_state(state, feedback_note=feedback_text)
+                new_checkpoint(
+                    state,
+                    phase="rough_cut",
+                    round_number=next_round,
+                    artifact=artifact,
+                    prompt="Okay, this is the revised rough draft, how does this look?",
+                )
+    elif phase.endswith("round_cap"):
+        if "keep going" in feedback_text.lower():
+            state["maxReviewRounds"] = int(state.get("maxReviewRounds", MAX_REVIEW_ROUNDS)) + 1
+            state["phase"] = phase.replace("_round_cap", "")
+            heartbeat("human explicitly allowed another review round")
+        elif approved:
+            state["phase"] = "rough_cut" if phase.startswith("storyboard") else "final_render"
+            heartbeat("round-cap checkpoint approved")
+        else:
+            state["state"] = "cancelled"
+            state["liveWorker"] = False
+            heartbeat("round-cap checkpoint cancelled by feedback")
+    else:
+        raise SystemExit(f"Unknown review phase {phase}")
+
+    save_ticket_state(state)
+    return state
+
+
+def workflow_status(ticket_id: str) -> dict[str, Any]:
+    state = load_ticket_state(ticket_id)
+    print(json.dumps(state, indent=2))
+    return state
+
+
+def smoke_review_loop() -> dict[str, Any]:
+    ticket_id = "SMOKE-VID"
+    path = ticket_state_path(ticket_id)
+    if path.exists():
+        path.unlink()
+    smoke_root = REVIEW_DIR / ticket_id
+    if smoke_root.exists():
+        shutil.rmtree(smoke_root)
+
+    steps: list[dict[str, Any]] = []
+    state = start_workflow_ticket(ticket_id, force=True)
+    steps.append({"step": "storyboard", "state": state["state"], "phase": state["phase"], "round": state["round"], "prompt": state["lastPrompt"]})
+    if state["state"] != "awaiting_feedback" or state["phase"] != "storyboard":
+        raise AssertionError("smoke failed to pause at storyboard checkpoint")
+
+    state = handle_feedback(ticket_id, "Approved storyboard direction; proceed to rough cut.")
+    steps.append({"step": "approve_storyboard", "state": state["state"], "phase": state["phase"], "round": state["round"], "prompt": state["lastPrompt"]})
+    if state["state"] != "awaiting_feedback" or state["phase"] != "rough_cut":
+        raise AssertionError("smoke failed to pause at rough-cut checkpoint")
+    rough_1 = latest_checkpoint(state)["artifact"]
+    if rough_1["fps"] != DRAFT_FPS:
+        raise AssertionError("rough cut was not rendered at draft fps")
+
+    state = handle_feedback(ticket_id, "The wave reads; make the revision clearer with an explicit readability note.")
+    steps.append({"step": "rough_feedback", "state": state["state"], "phase": state["phase"], "round": state["round"], "prompt": state["lastPrompt"]})
+    if state["state"] != "awaiting_feedback" or state["phase"] != "rough_cut" or int(state["round"]) != 2:
+        raise AssertionError("smoke failed to produce revised rough cut in same ticket")
+    rough_2 = latest_checkpoint(state)["artifact"]
+    if rough_2["fps"] != DRAFT_FPS or rough_2.get("feedbackApplied") is None:
+        raise AssertionError("revised rough cut did not carry feedback")
+    if state["ticketId"] != ticket_id or int(state["resumeCount"]) != 2:
+        raise AssertionError("feedback did not resume the same ticket twice")
+
+    summary = {
+        "status": "pass",
+        "ticketId": ticket_id,
+        "sameTicketLifecycle": True,
+        "resumeCount": state["resumeCount"],
+        "multipleRoundsSupported": True,
+        "finalState": state["state"],
+        "finalPhase": state["phase"],
+        "finalRound": state["round"],
+        "storyboardArtifact": state["checkpoints"][0]["artifact"],
+        "roughCutRound1": rough_1,
+        "revisedRoughCutRound2": rough_2,
+        "steps": steps,
+    }
+    summary_path = REVIEW_DIR / "smoke_summary.json"
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    summary_path.write_text(json.dumps(summary, indent=2) + "\n")
+    heartbeat(f"SMOKE PASS: storyboard -> approve -> rough cut -> feedback -> revised cut ({rel(summary_path)})")
+    return summary
+
+
+def path_arg(value: str) -> Path:
+    path = Path(value)
+    return path if path.is_absolute() else ROOT / path
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="CPU-only VIDPIP asset-rig stop-motion proof")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("assets", help="write isolated part PNGs")
+
+    render_parser = sub.add_parser("render", help="pose+composite+mp4")
+    render_parser.add_argument("--fps", type=int, default=FPS, help="output frames per second; use 4 for rough cuts")
+    render_parser.add_argument("--output", type=path_arg, default=VIDEO_PATH, help="mp4 output path")
+    render_parser.add_argument("--frames-dir", type=path_arg, default=FRAME_DIR, help="temporary frame output directory")
+    render_parser.add_argument("--validation", type=path_arg, default=VALIDATION_PATH, help="validation summary output path")
+    render_parser.add_argument("--title", default=None, help="optional frame overlay title")
+    render_parser.add_argument("--note", default=None, help="optional frame overlay note")
+
+    draft_parser = sub.add_parser("draft", help="render the standard low-fps (~4fps) rough cut")
+    draft_parser.add_argument("--output", type=path_arg, default=DRAFT_VIDEO_PATH, help="draft mp4 output path")
+
+    storyboard_parser = sub.add_parser("storyboard", help="generate cheap shot-by-shot storyboard artifact before render")
+    storyboard_parser.add_argument("--ticket", default="local", help="ticket id for artifact paths")
+    storyboard_parser.add_argument("--round", type=int, default=1, help="storyboard round number")
+    storyboard_parser.add_argument("--feedback-note", default=None, help="optional feedback note applied to this board")
+
+    assert_parser = sub.add_parser("assert", help="validate artifacts")
+    assert_parser.add_argument("--video", type=path_arg, default=VIDEO_PATH, help="video path to validate")
+    assert_parser.add_argument("--fps", type=int, default=FPS, help="expected fps")
+    assert_parser.add_argument("--frames", type=int, default=FRAME_COUNT, help="expected encoded frame count")
+
+    sub.add_parser("all", help="assets+render+assert")
+    sub.add_parser("clean", help="remove output directory")
+
+    start_parser = sub.add_parser("workflow-start", help="start a VID ticket and pause at storyboard checkpoint")
+    start_parser.add_argument("--ticket", required=True, help="ticket id to checkpoint")
+    start_parser.add_argument("--force", action="store_true", help="replace existing local ticket state")
+
+    feedback_parser = sub.add_parser("workflow-feedback", help="resume same awaiting_feedback ticket with a human comment")
+    feedback_parser.add_argument("--ticket", required=True, help="ticket id to resume")
+    feedback_parser.add_argument("--comment", required=True, help="human feedback/comment body")
+
+    status_parser = sub.add_parser("workflow-status", help="print local checkpoint state for a ticket")
+    status_parser.add_argument("--ticket", required=True, help="ticket id")
+
+    sub.add_parser("smoke-review", help="run storyboard -> approve -> rough cut -> feedback -> revised cut smoke loop")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     if args.command == "assets":
         generate_assets()
     elif args.command == "render":
-        render_clip()
+        render_clip(fps=args.fps, video_path=args.output, frame_dir=args.frames_dir, validation_path=args.validation, title=args.title, note=args.note)
+    elif args.command == "draft":
+        render_clip(
+            fps=DRAFT_FPS,
+            video_path=args.output,
+            frame_dir=OUTPUT_DIR / "draft_frames",
+            validation_path=OUTPUT_DIR / "draft_validation_summary.json",
+            title=f"ROUGH CUT — {DRAFT_FPS}fps review draft",
+        )
+    elif args.command == "storyboard":
+        if not META_PATH.exists():
+            generate_assets()
+        generate_storyboard(ticket_id=args.ticket, round_number=args.round, feedback_note=args.feedback_note)
     elif args.command == "assert":
-        run_assertions()
+        run_assertions(args.video, expected_fps=args.fps, expected_frames=args.frames)
     elif args.command == "all":
         generate_assets()
         render_clip()
         run_assertions()
     elif args.command == "clean":
         clean_outputs()
+    elif args.command == "workflow-start":
+        start_workflow_ticket(args.ticket, force=args.force)
+    elif args.command == "workflow-feedback":
+        handle_feedback(args.ticket, args.comment)
+    elif args.command == "workflow-status":
+        workflow_status(args.ticket)
+    elif args.command == "smoke-review":
+        smoke_review_loop()
     return 0
 
 

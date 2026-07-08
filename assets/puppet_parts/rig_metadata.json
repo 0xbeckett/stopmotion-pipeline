@@ -3,6 +3,7 @@
   "description": "Three isolated transparent puppet part images; no composed source frames.",
   "fps": 12,
   "frame_count": 24,
+  "duration_seconds": 2.0,
   "resolution": [
     640,
     480

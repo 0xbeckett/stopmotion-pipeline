@@ -3,3 +3,8 @@ __pycache__/
 .env
 .venv/
 output/frames/
+output/draft_frames/
+output/storyboards/
+output/review_workflow/
+output/draft_validation_summary.json
+output/puppet_loop_rough_4fps.mp4
