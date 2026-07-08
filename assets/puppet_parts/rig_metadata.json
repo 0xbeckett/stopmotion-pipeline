@@ -1,0 +1,51 @@
+{
+  "schema": "vidpip.cpu-cutout-rig.v1",
+  "description": "Three isolated transparent puppet part images; no composed source frames.",
+  "fps": 12,
+  "frame_count": 24,
+  "resolution": [
+    640,
+    480
+  ],
+  "parts": {
+    "body": {
+      "path": "body.png",
+      "pivot": [
+        90,
+        150
+      ],
+      "anchors": {
+        "left_shoulder": [
+          42,
+          86
+        ],
+        "right_shoulder": [
+          138,
+          86
+        ]
+      }
+    },
+    "left_arm": {
+      "path": "left_arm.png",
+      "pivot": [
+        27,
+        22
+      ],
+      "wrist": [
+        27,
+        150
+      ]
+    },
+    "right_arm": {
+      "path": "right_arm.png",
+      "pivot": [
+        27,
+        22
+      ],
+      "wrist": [
+        27,
+        150
+      ]
+    }
+  }
+}

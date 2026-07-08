@@ -1,0 +1,23 @@
+{
+  "status": "pass",
+  "source_of_truth": "code rig geometry, not a model/vision score",
+  "assets": [
+    "asset body: isolated RGBA bbox=(32, 3, 148, 215) transparent_corners=ok",
+    "asset left_arm: isolated RGBA bbox=(5, 13, 49, 166) transparent_corners=ok",
+    "asset right_arm: isolated RGBA bbox=(5, 13, 49, 166) transparent_corners=ok"
+  ],
+  "pose_geometry": [
+    "frame 0: shoulders L=[272.0, 201.0] R=[368.0, 201.0] wrists L=[217.905, 317.007] R=[422.095, 317.007] bbox=(217.9, 115.0, 422.1, 355.0)",
+    "frame 12: shoulders L=[272.0, 201.0] R=[368.0, 201.0] wrists L=[217.905, 317.007] R=[422.095, 317.007] bbox=(217.9, 115.0, 422.1, 355.0)",
+    "pose geometry: 24 frames passed attachment/length/bbox/reference assertions"
+  ],
+  "video": {
+    "width": 640,
+    "height": 480,
+    "fps": 12.0,
+    "duration": 2.0,
+    "frames": 24,
+    "path": "output/puppet_loop.mp4",
+    "sha256": "be0421146e36bd02c0a31efc302e5e5ea6e5f95d96d21a947a7d805859df5ab2"
+  }
+}
