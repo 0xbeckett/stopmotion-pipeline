@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import shutil
 import subprocess
 import time
@@ -79,17 +80,17 @@ STORYBOARD_BEATS = [
     },
 ]
 
-APPROVAL_TOKENS = (
-    "approve",
-    "approved",
-    "ship it",
-    "looks good",
-    "lgtm",
-    "go ahead",
-    "yes",
-    "works for me",
+CHANGE_REQUEST_RE = re.compile(r"\b(?:but|except|change|changes|revise|revision|adjust|needs?|make|fix|fixes)\b")
+APPROVAL_RE = re.compile(
+    r"\b(?:approve|approved|ship\s+it|looks\s+good|lgtm|go\s+ahead|yes|works\s+for\s+me)\b",
+    re.IGNORECASE,
 )
-NEGATION_TOKENS = ("but", "except", "change", "revise", "adjust", "not ", "needs", "make ")
+NEGATED_APPROVAL_PREFIX_RE = re.compile(
+    r"\b(?:do\s+not|don't|dont|not|never|no|cannot|can't|cant|won't|wont|should\s+not|shouldn't|shouldnt)\b"
+    r"(?:[\W_]+\w+){0,6}[\W_]*$",
+    re.IGNORECASE,
+)
+NEGATED_APPROVAL_SUFFIX_RE = re.compile(r"^\W*(?:not\s+yet|not\s+right\s+now|not\s+now|yet)\b", re.IGNORECASE)
 
 
 def heartbeat(message: str) -> None:
@@ -744,8 +745,21 @@ def current_git_head() -> str | None:
 
 
 def is_approval(text: str) -> bool:
-    lowered = text.lower()
-    return any(token in lowered for token in APPROVAL_TOKENS) and not any(token in lowered for token in NEGATION_TOKENS)
+    """Return True only for unambiguous approval comments.
+
+    Approval words embedded in negations (for example "don't approve yet") must not
+    advance the workflow, while round-cap language such as "approve as-is" should.
+    """
+    normalized = text.lower().replace("’", "'")
+    if CHANGE_REQUEST_RE.search(normalized):
+        return False
+    for match in APPROVAL_RE.finditer(normalized):
+        prefix = normalized[max(0, match.start() - 80) : match.start()]
+        suffix = normalized[match.end() : match.end() + 24]
+        if NEGATED_APPROVAL_PREFIX_RE.search(prefix) or NEGATED_APPROVAL_SUFFIX_RE.search(suffix):
+            continue
+        return True
+    return False
 
 
 def load_ticket_state(ticket_id: str) -> dict[str, Any]:
@@ -886,6 +900,75 @@ def render_final_for_state(state: dict[str, Any]) -> dict[str, Any]:
     return {"type": "final", "fps": FPS, "video": rel(video_path), "validation": rel(validation_path), "frames": summary["video"]["frames"]}
 
 
+def request_storyboard_round(state: dict[str, Any], *, round_number: int, feedback_note: str | None, prompt: str) -> None:
+    ticket_id = state["ticketId"]
+    state["round"] = round_number
+    storyboard = generate_storyboard(
+        ticket_id=ticket_id,
+        round_number=round_number,
+        feedback_note=feedback_note,
+        out_dir=REVIEW_DIR / ticket_id / f"storyboard_round_{round_number}",
+    )
+    new_checkpoint(
+        state,
+        phase="storyboard",
+        round_number=round_number,
+        artifact={
+            "type": "storyboard",
+            "contactSheet": storyboard["contact_sheet"],
+            "beatSheet": storyboard["beat_sheet_md"],
+            "thumbnails": storyboard["thumbnails"],
+        },
+        prompt=prompt,
+    )
+
+
+def advance_storyboard_to_rough_cut(state: dict[str, Any]) -> None:
+    state["phase"] = "rough_cut"
+    state["round"] = 1
+    artifact = render_rough_cut_for_state(state)
+    new_checkpoint(
+        state,
+        phase="rough_cut",
+        round_number=1,
+        artifact=artifact,
+        prompt="Okay, this is the rough draft, how does this look?",
+    )
+
+
+def request_rough_cut_round(state: dict[str, Any], *, round_number: int, feedback_note: str | None, prompt: str) -> None:
+    state["round"] = round_number
+    artifact = render_rough_cut_for_state(state, feedback_note=feedback_note)
+    new_checkpoint(
+        state,
+        phase="rough_cut",
+        round_number=round_number,
+        artifact=artifact,
+        prompt=prompt,
+    )
+
+
+def finish_from_approved_rough_cut(state: dict[str, Any]) -> None:
+    artifact = render_final_for_state(state)
+    state["finalArtifact"] = artifact
+    state["state"] = "in_review"
+    state["phase"] = "final_render"
+    state["liveWorker"] = False
+    heartbeat(f"rough cut approved; final render ready for reviewer: {artifact['video']}")
+
+
+def surface_round_cap(state: dict[str, Any], *, phase: str, round_number: int) -> None:
+    max_rounds = int(state.get("maxReviewRounds", MAX_REVIEW_ROUNDS))
+    label = "Storyboard" if phase == "storyboard" else "Rough cut"
+    new_checkpoint(
+        state,
+        phase=f"{phase}_round_cap",
+        round_number=round_number,
+        artifact={"type": "round_cap", "maxReviewRounds": max_rounds},
+        prompt=f"{label} has hit {max_rounds} review rounds. Approve as-is, keep going, or cancel?",
+    )
+
+
 def handle_feedback(ticket_id: str, feedback_text: str) -> dict[str, Any]:
     state = load_ticket_state(ticket_id)
     if state.get("state") != "awaiting_feedback":
@@ -901,84 +984,62 @@ def handle_feedback(ticket_id: str, feedback_text: str) -> dict[str, Any]:
     heartbeat(f"RESUME same ticket {ticket_id} session={state['sessionId']} with feedback: {feedback_text}")
 
     approved = is_approval(feedback_text)
+    max_rounds = int(state.get("maxReviewRounds", MAX_REVIEW_ROUNDS))
     if phase == "storyboard":
         if approved:
-            state["phase"] = "rough_cut"
-            state["round"] = 1
-            artifact = render_rough_cut_for_state(state)
-            new_checkpoint(
-                state,
-                phase="rough_cut",
-                round_number=1,
-                artifact=artifact,
-                prompt="Okay, this is the rough draft, how does this look?",
-            )
+            advance_storyboard_to_rough_cut(state)
+        elif round_number >= max_rounds:
+            surface_round_cap(state, phase="storyboard", round_number=round_number)
         else:
-            if round_number >= MAX_REVIEW_ROUNDS:
-                new_checkpoint(
-                    state,
-                    phase="storyboard_round_cap",
-                    round_number=round_number,
-                    artifact={"type": "round_cap", "maxReviewRounds": MAX_REVIEW_ROUNDS},
-                    prompt=f"Storyboard has hit {MAX_REVIEW_ROUNDS} review rounds. Approve as-is, keep going, or cancel?",
-                )
-            else:
-                next_round = round_number + 1
-                state["round"] = next_round
-                storyboard = generate_storyboard(
-                    ticket_id=ticket_id,
-                    round_number=next_round,
-                    feedback_note=feedback_text,
-                    out_dir=REVIEW_DIR / ticket_id / f"storyboard_round_{next_round}",
-                )
-                new_checkpoint(
-                    state,
-                    phase="storyboard",
-                    round_number=next_round,
-                    artifact={
-                        "type": "storyboard",
-                        "contactSheet": storyboard["contact_sheet"],
-                        "beatSheet": storyboard["beat_sheet_md"],
-                        "thumbnails": storyboard["thumbnails"],
-                    },
-                    prompt="Revised storyboard is posted. Does this direction now make sense before render?",
-                )
+            request_storyboard_round(
+                state,
+                round_number=round_number + 1,
+                feedback_note=feedback_text,
+                prompt="Revised storyboard is posted. Does this direction now make sense before render?",
+            )
     elif phase == "rough_cut":
         if approved:
-            artifact = render_final_for_state(state)
-            state["finalArtifact"] = artifact
-            state["state"] = "in_review"
-            state["phase"] = "final_render"
-            state["liveWorker"] = False
-            heartbeat(f"rough cut approved; final render ready for reviewer: {artifact['video']}")
+            finish_from_approved_rough_cut(state)
+        elif round_number >= max_rounds:
+            surface_round_cap(state, phase="rough_cut", round_number=round_number)
         else:
-            if round_number >= MAX_REVIEW_ROUNDS:
-                new_checkpoint(
+            request_rough_cut_round(
+                state,
+                round_number=round_number + 1,
+                feedback_note=feedback_text,
+                prompt="Okay, this is the revised rough draft, how does this look?",
+            )
+    elif phase.endswith("_round_cap"):
+        base_phase = phase.removesuffix("_round_cap")
+        if "keep going" in feedback_text.lower():
+            next_round = round_number + 1
+            state["maxReviewRounds"] = max(max_rounds + 1, next_round)
+            heartbeat("human explicitly allowed another review round")
+            if base_phase == "storyboard":
+                request_storyboard_round(
                     state,
-                    phase="rough_cut_round_cap",
-                    round_number=round_number,
-                    artifact={"type": "round_cap", "maxReviewRounds": MAX_REVIEW_ROUNDS},
-                    prompt=f"Rough cut has hit {MAX_REVIEW_ROUNDS} review rounds. Approve as-is, keep going, or cancel?",
+                    round_number=next_round,
+                    feedback_note=feedback_text,
+                    prompt="Extra storyboard review round is posted. Does this direction now make sense before render?",
+                )
+            elif base_phase == "rough_cut":
+                request_rough_cut_round(
+                    state,
+                    round_number=next_round,
+                    feedback_note=feedback_text,
+                    prompt="Extra rough-cut review round is posted. How does this look now?",
                 )
             else:
-                next_round = round_number + 1
-                state["round"] = next_round
-                artifact = render_rough_cut_for_state(state, feedback_note=feedback_text)
-                new_checkpoint(
-                    state,
-                    phase="rough_cut",
-                    round_number=next_round,
-                    artifact=artifact,
-                    prompt="Okay, this is the revised rough draft, how does this look?",
-                )
-    elif phase.endswith("round_cap"):
-        if "keep going" in feedback_text.lower():
-            state["maxReviewRounds"] = int(state.get("maxReviewRounds", MAX_REVIEW_ROUNDS)) + 1
-            state["phase"] = phase.replace("_round_cap", "")
-            heartbeat("human explicitly allowed another review round")
+                raise SystemExit(f"Unknown round-cap phase {phase}")
         elif approved:
-            state["phase"] = "rough_cut" if phase.startswith("storyboard") else "final_render"
-            heartbeat("round-cap checkpoint approved")
+            if base_phase == "storyboard":
+                heartbeat("round-cap checkpoint approved; advancing storyboard as-is to rough cut")
+                advance_storyboard_to_rough_cut(state)
+            elif base_phase == "rough_cut":
+                heartbeat("round-cap checkpoint approved; advancing rough cut as-is to final render")
+                finish_from_approved_rough_cut(state)
+            else:
+                raise SystemExit(f"Unknown round-cap phase {phase}")
         else:
             state["state"] = "cancelled"
             state["liveWorker"] = False
